@@ -1,0 +1,79 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function me() { return request.auth.uid; }
+    function path(c, id) { return /databases/$(db)/documents/$(c)/$(id); }
+    function admin() { return request.auth != null && exists(path('admins', me())); }
+
+    // 전시된 눈사람: 이름, 별명, 작은 그림
+    match /snowmen/{id} {
+      allow read: if true;
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['uid','name','by','thumb','turn','at','flags','likes'])
+        && request.resource.data.keys().hasAll(['uid','name','by','thumb','turn','at','flags','likes'])
+        && request.resource.data.uid == me()
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 12
+        && request.resource.data.by is string && request.resource.data.by.size() > 0 && request.resource.data.by.size() <= 10
+        && request.resource.data.thumb is string && request.resource.data.thumb.size() < 200000
+        && request.resource.data.thumb.matches('data:image/(png|webp);base64,[A-Za-z0-9+/=]+')
+        && request.resource.data.turn is number
+        && request.resource.data.at == request.time
+        && request.resource.data.flags == 0 && request.resource.data.likes == 0
+        && existsAfter(path('shapes', id))
+        && getAfter(path('quota', me())).data.last == id;
+      // 신고와 좋아요: 한 사람이 한 작품에 한 번씩, 1씩만 바꿀 수 있다
+      allow update: if request.auth != null && (
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['flags'])
+          && ((request.resource.data.flags == resource.data.flags + 1
+              && !exists(path('reports', id + '_' + me())) && existsAfter(path('reports', id + '_' + me())))
+            || (admin() && request.resource.data.flags == 0)))
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+          && ((request.resource.data.likes == resource.data.likes + 1
+              && !exists(path('likes', id + '_' + me())) && existsAfter(path('likes', id + '_' + me())))
+            || (request.resource.data.likes == resource.data.likes - 1
+              && exists(path('likes', id + '_' + me())) && !existsAfter(path('likes', id + '_' + me()))))));
+      allow delete: if request.auth != null && (resource.data.uid == me() || admin());
+    }
+    // 3차원 모양 (눌러서 볼 때만 내려받음)
+    match /shapes/{id} {
+      allow get: if true;
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['uid','data'])
+        && request.resource.data.uid == me()
+        && request.resource.data.data is bytes && request.resource.data.data.size() < 900000
+        && getAfter(path('snowmen', id)).data.uid == me();
+      allow delete: if request.auth != null && (resource.data.uid == me() || admin());
+    }
+    // 하루에 5개까지
+    match /quota/{uid} {
+      allow get: if request.auth != null && uid == me();
+      allow create, update: if request.auth != null && uid == me()
+        && request.resource.data.keys().hasOnly(['day','n','last'])
+        && request.resource.data.day is int && request.resource.data.n is int && request.resource.data.last is string
+        && request.time.toMillis() - request.resource.data.day * 86400000 >= 0
+        && request.time.toMillis() - request.resource.data.day * 86400000 < 86400000
+        && request.resource.data.n <= 5
+        && request.resource.data.n == (resource != null && resource.data.day == request.resource.data.day ? resource.data.n + 1 : 1)
+        && !exists(path('snowmen', request.resource.data.last)) && existsAfter(path('snowmen', request.resource.data.last));
+    }
+    // 누가 무엇에 좋아요를 눌렀는지 (숫자와 항상 함께 바뀐다)
+    match /likes/{rid} {
+      allow get: if request.auth != null && rid.matches('.*_' + me());
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['id','uid']) && request.resource.data.uid == me()
+        && rid == request.resource.data.id + '_' + me()
+        && getAfter(path('snowmen', request.resource.data.id)).data.likes == get(path('snowmen', request.resource.data.id)).data.likes + 1;
+      allow delete: if request.auth != null && resource.data.uid == me()
+        && getAfter(path('snowmen', resource.data.id)).data.likes == get(path('snowmen', resource.data.id)).data.likes - 1;
+    }
+    match /reports/{rid} {
+      allow read, delete: if admin();
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['id','uid','at'])
+        && request.resource.data.uid == me() && request.resource.data.at == request.time
+        && rid == request.resource.data.id + '_' + me();
+    }
+    // 관리자 명단은 Firebase 콘솔에서만 고칠 수 있다
+    match /admins/{uid} { allow get: if request.auth != null && uid == me(); }
+  }
+}
